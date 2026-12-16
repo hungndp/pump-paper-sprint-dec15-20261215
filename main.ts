@@ -4,20 +4,23 @@
 // imports, no clock, no environment, no randomness — the same batch stream
 // always produces byte-identical orders.
 //
-// Design (three tiers plus a pyramid add):
+// Design (core tier plus a pyramid add, and a pacer):
 // - Core: buy a proven runner on a 12-35% pullback from a recent peak, take
 //   half off at +10%, stop the remainder at -6%, cap the hold at 450 slots,
 //   exit early on a 60-slot stall or a creator dump.
 // - Add: a core position marking +12% with buy flow still in control gets
 //   one pyramid add of half the initial stake; exits then trail -8% off the
 //   best mark with a 700-slot cap. Scale rides winners, it does not lead.
-// - Scout: smaller, faster version of the pullback idea (+5% / -6%, 90 slots).
-// - Pacer: tiny committed round trips on liquid coins, one per 2000 slots
-//   after slot 4000 of the run, targeting 32 trips so the 20-coin guardrail
-//   keeps a wide margin even if core/scout stay quiet.
+// - Pacer: tiny committed round trips on liquid coins, one per 1200 slots
+//   after slot 2000 of the run, targeting 32 trips so the 20-coin guardrail
+//   keeps a wide margin on a 6-hour clock even if core stays quiet.
+// There is deliberately no small scout tier: measured on the dev window and
+// paired stress copies, small fast trades occupied the five position slots
+// and, under one-buy-per-coin, blocked later core entries on the same coins;
+// removing them raised dev PnL and the stress median and right tail.
 // One buy per coin ever (a rejected/failed buy is forgotten and may retry),
 // at most two new positions per batch, and marked equity under 9.2 SOL stops
-// core/scout/add entries while the pacer keeps the guardrail alive.
+// core/add entries while the pacer keeps the guardrail alive.
 
 // Per-tier parameters, grouped so each tier reads as one design decision.
 const CORE = {
@@ -26,12 +29,8 @@ const CORE = {
   tp: 1.1, stop: 0.94, capSlots: 450, stallSlots: 60, stallMark: 1.02,
 };
 const ADD = { trigger: 1.12, fraction: 0.5, trail: 0.92, capSlots: 700 };
-const SCOUT = {
-  sol: 0.03, peakX: 1.8, nowX: 1.4, dipLo: 0.12, dipHi: 0.4, minReal: 12,
-  tp: 1.05, stop: 0.94, capSlots: 90,
-};
 const PACER = {
-  sol: 0.011, start: 4000, every: 2000, target: 32,
+  sol: 0.011, start: 2000, every: 1200, target: 32,
   minReal: 4, minAge: 100, nowX: 1.5, tp: 1.03, stop: 0.97, capSlots: 25,
 };
 const {
@@ -46,11 +45,6 @@ const {
   capSlots: ADD_CAP_SLOTS,
 } = ADD;
 const {
-  sol: SCOUT_SOL, peakX: SCOUT_PEAK_X, nowX: SCOUT_NOW_X, dipLo: SCOUT_DIP_LO,
-  dipHi: SCOUT_DIP_HI, minReal: SCOUT_MIN_REAL, tp: SCOUT_TP,
-  stop: SCOUT_STOP, capSlots: SCOUT_CAP_SLOTS,
-} = SCOUT;
-const {
   sol: PACER_SOL, start: PACER_START, every: PACER_EVERY, target: PACER_TARGET,
   minReal: PACER_MIN_REAL, minAge: PACER_MIN_AGE, nowX: PACER_NOW_X,
   tp: PACER_TP, stop: PACER_STOP, capSlots: PACER_CAP_SLOTS,
@@ -60,7 +54,7 @@ const EQUITY_FLOOR = 9.2, MIN_TRIP_SOL = 0.01, MAX_NEW_PER_BATCH = 2;
 const BUY_SLIPPAGE_BPS = 500, SELL_SLIPPAGE_BPS = 1000;
 const LAMPORTS = 1e9;
 
-type Tier = 'core' | 'scout' | 'pacer';
+type Tier = 'core' | 'pacer';
 
 interface FlowTick { buy: boolean; sol: number }
 interface Coin {
@@ -322,10 +316,6 @@ function runExits(orders: any[], slot: number, equity: number): void {
       } else if (!meta.tpDone && age >= CORE_STALL_SLOTS && mark < CORE_STALL_MARK) {
         sellOrder(orders, mint, pos.token, 'exit', 'core');
       }
-    } else if (meta.tier === 'scout') {
-      if (mark >= SCOUT_TP || mark <= SCOUT_STOP || age >= SCOUT_CAP_SLOTS) {
-        sellOrder(orders, mint, pos.token, 'exit', 'scout');
-      }
     } else {
       if (mark >= PACER_TP || mark <= PACER_STOP || age >= PACER_CAP_SLOTS) {
         sellOrder(orders, mint, pos.token, 'exit', 'pacer');
@@ -346,16 +336,6 @@ function isCore(c: Coin, slot: number): boolean {
   const dip = 1 - now / pk.x;
   if (dip < CORE_DIP_LO || dip > CORE_DIP_HI) return false;
   return flowOk(c, 7, 0.3, 2);
-}
-function isScout(c: Coin, slot: number): boolean {
-  if (c.createdSlot === null || c.complete) return false;
-  if (c.realQuoteSol < SCOUT_MIN_REAL) return false;
-  const pk = peak(c, slot);
-  const now = ratioX(c);
-  if (pk.x < SCOUT_PEAK_X || now < SCOUT_NOW_X) return false;
-  const dip = 1 - now / pk.x;
-  if (dip < SCOUT_DIP_LO || dip > SCOUT_DIP_HI) return false;
-  return flowOk(c, 7, 0.2, 2);
 }
 function isPacer(c: Coin, slot: number): boolean {
   if (c.createdSlot === null || c.complete || c.creatorSold) return false;
@@ -391,11 +371,6 @@ function runEntries(orders: any[], slot: number, equity: number): void {
     if (!room()) break;
     if (bought.has(c.mint)) continue;
     if (isCore(c, slot) && buyOrder(orders, c, 'core', CORE_SOL, 'buy')) newCount++;
-  }
-  for (const c of candidates) {
-    if (!room()) break;
-    if (bought.has(c.mint)) continue;
-    if (isScout(c, slot) && buyOrder(orders, c, 'scout', SCOUT_SOL, 'buy')) newCount++;
   }
 }
 
